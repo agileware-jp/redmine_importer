@@ -148,6 +148,14 @@ class ImporterController < ApplicationController
           end
         end
 
+        # refs #122553: 本体の編集画面で直せない Issue は取り込みでも直させない（何も保存しないのでスキップ扱い）
+        unless issue.attributes_editable?(User.current)
+          @skip_count += 1
+          raise RowFailed
+        end
+        # refs #122553: トラッカーの読み取り専用は変更前の状態で判定する
+        @tracker_read_only = issue.read_only_attribute_names(User.current).include?('tracker_id')
+
         # init journal
         note = row[journal_field] || ''
         journal = issue.init_journal(author || User.current,
@@ -255,19 +263,24 @@ class ImporterController < ApplicationController
     if unique_attr == 'standard_field-id' && !use_issue_id
       if cached_parent = @issue_by_unique_attr[parent_value]
         issue.parent_issue_id = cached_parent.id
-      else
-        # Parent not in cache yet - register callback for deferred assignment
-        @deferred_callbacks.register(parent_value, :set_parent, row[unique_field])
+        return false
       end
-      return
+
+      # Parent not in cache yet - register callback for deferred assignment
+      @deferred_callbacks.register(parent_value, :set_parent, row[unique_field])
+      return parent_value.to_s.delete_prefix('#') != issue.parent_id.to_s
     end
+    # refs #122553: 本体と同じく、今の親は見えなくなっていても指定どおりとみなす
+    return false if unique_attr == 'standard_field-id' && parent_value.to_s.delete_prefix('#') == issue.parent_id.to_s
 
     # Standard lookup via issue_for_unique_attr
     issue.parent_issue_id = issue_for_unique_attr(unique_attr, parent_value, row).id
+    false
   rescue NoIssueForUniqueValue
     # Register callback for deferred parent assignment
     # Parent issue may appear later in CSV
     @deferred_callbacks.register(parent_value, :set_parent, row[unique_field])
+    true
   rescue MultipleIssuesForUniqueValue
     @failed_count += 1
     @failed_issues[@failed_count] = row
@@ -352,6 +365,41 @@ class ImporterController < ApplicationController
   end
 
   private
+
+  # refs #122553: 本体と同じく、編集できないカスタムフィールドは書式違いや見えない列の空欄でも書き換えない
+  def keep_locked_custom_field_values(issue)
+    editable_ids = issue.editable_custom_field_values(User.current).map(&:custom_field_id)
+    issue.custom_field_values.each { |v| v.value = v.value_was unless editable_ids.include?(v.custom_field_id) }
+  end
+
+  # refs #122553: ワークフローの読み取り専用項目・見えないカスタムフィールド・許可外のステータスを変えるか
+  # トラッカーは変更前の状態で、ステータスは列で指定したときだけ判定する（本体の safe_attributes= と同じ基準）
+  # 見えない項目は値を推測させないよう空欄以外を一律違反にし、数値は 1.50 と 1.5 の書式違いを変更とみなさない
+  def workflow_violation?(issue, row, status, deferred_parent)
+    user = User.current
+    read_only = issue.read_only_attribute_names(user)
+    numeric = %w[int float]
+    values = lambda do |cfv, v|
+      cf = cfv.custom_field
+      Array(v).compact_blank.map { |x| numeric.include?(cf.field_format) ? cf.cast_value(x) : x.to_s }.sort
+    end
+    changed = issue.changes.reject { |_, (was, now)| was.blank? && now.blank? }.keys - ['tracker_id']
+    # parent_issue_id は仮想属性で changed に出ない。CSV の後の行を指す親は保存後に付くので、ここで変更とみなす
+    changed += ['parent_issue_id'] if deferred_parent || issue.parent_issue_id.to_s != issue.parent_id.to_s
+    visible_cf_ids = issue.visible_custom_field_values(user).map(&:custom_field_id)
+    hidden_cell = issue.custom_field_values.any? do |v|
+      column = @attrs_map["custom_field-#{v.custom_field.name}"]
+      visible_cf_ids.exclude?(v.custom_field_id) && column && row[column].present?
+    end
+    changed_cf_ids = issue.custom_field_values.reject { |v| values.call(v, v.value) == values.call(v, v.value_was) }
+                          .map(&:custom_field_id)
+
+    (changed & read_only).any? ||
+      (@tracker_read_only && issue.tracker_id_changed?) ||
+      hidden_cell ||
+      changed_cf_ids.any? { |id| visible_cf_ids.include?(id) && read_only.include?(id.to_s) } ||
+      (status && issue.status_id_changed? && issue.new_statuses_allowed_to(user).exclude?(issue.status))
+  end
 
   # POST result: everything the legacy single-request import did before its
   # row loop — validations plus persisting the mapping so subsequent run
@@ -589,6 +637,13 @@ class ImporterController < ApplicationController
     project ||= @project
 
     begin
+      # refs #122553: 列で別プロジェクトを指定して、権限のないプロジェクトに Issue を作らせない
+      if project != @project && !User.current.allowed_to?(:add_issues, project)
+        @unfound_class = 'Project'
+        @unfound_key = fetch('standard_field-project', row)
+        raise ActiveRecord::RecordNotFound
+      end
+
       row.each do |k, v|
         k = k.unpack('U*').pack('U*') if k.is_a?(String)
         v = v.unpack('U*').pack('U*') if v.is_a?(String)
@@ -666,9 +721,24 @@ class ImporterController < ApplicationController
 
       update_project_issues_stat(project)
       assign_issue_attrs(issue, category, fixed_version_id, assigned_to, status, row, priority, tracker)
-      handle_parent_issues(issue, row, ignore_non_exist, @unique_attr, unique_field)
+      @deferred_callbacks.begin_row
+      deferred_parent = handle_parent_issues(issue, row, ignore_non_exist, @unique_attr, unique_field)
       handle_custom_fields(add_versions, issue, project, row)
-      handle_watchers(issue, row, watchers)
+      issue.singleton_class.include RedmineImporter::Concerns::ValidateStatus
+      # refs #122553: 違反行は丸ごとスキップする（件数は handle_issue_update で加算済み）
+      # 検証エラーにもなる行は保存せずに検証エラーとして報告する。ウォッチャーは即時保存されるため追加しない
+      violation = update_issue && workflow_violation?(issue, row, status, deferred_parent)
+      @deferred_callbacks.discard_row if violation
+      if violation && issue.valid?
+        @update_count -= 1
+        @skip_count += 1
+        @affect_projects_issues[project.name] -= 1
+        @affect_projects_issues.delete(project.name) if @affect_projects_issues[project.name].zero?
+        return
+      end
+
+      handle_watchers(issue, row, watchers) unless violation
+      keep_locked_custom_field_values(issue) if update_issue && !violation
     rescue RowFailed
       return
     rescue ActiveRecord::RecordNotFound
@@ -680,13 +750,11 @@ class ImporterController < ApplicationController
       return
     end
 
-    issue.singleton_class.include RedmineImporter::Concerns::ValidateStatus
-
     begin
       # The savepoint keeps the surrounding batch transaction usable when the
       # INSERT itself fails (e.g. on the primary key with use_issue_id) —
       # PostgreSQL aborts the whole transaction on any SQL error otherwise.
-      issue_saved = Issue.transaction(requires_new: true) { issue.save }
+      issue_saved = !violation && Issue.transaction(requires_new: true) { issue.save }
     rescue ActiveRecord::RecordNotUnique
       issue_saved = false
       @messages << l(:error_issue_id_taken)
@@ -764,6 +832,9 @@ class ImporterController < ApplicationController
         @messages << l(:warning_attr_error, attr: attr, message: error_message)
       end
     end
+  ensure
+    # refs #122553: 保存しなかった行の変更を、同じ Issue の次の行に持ち越さない
+    @issue_by_unique_attr.forget(row[unique_field]) if unique_field && !issue_saved
   end
 
   # Import options captured from the mapping form, in a JSON-serializable
@@ -825,7 +896,8 @@ class ImporterController < ApplicationController
     @deferred_callbacks = RedmineImporter::DeferredCallbacks.new(
       issue_cache: @issue_by_unique_attr,
       messages: @messages,
-      pending: settings['callbacks'] || {}
+      pending: settings['callbacks'] || {},
+      workflow_user: (User.current if import_param('update_issue'))
     )
   end
 
@@ -1024,7 +1096,8 @@ class ImporterController < ApplicationController
     end
 
     if use_issue_id && unique_attr == 'standard_field-id'
-      issues = [Issue.find_by_id(attr_value)].compact
+      # refs #122553: 見えない Issue は存在しない Issue と同じ結果にして、存在を漏らさない
+      issues = [Issue.visible.find_by_id(attr_value)].compact
     else
       # Use IssueQuery class Redmine >= 2.3.0
       begin
@@ -1043,7 +1116,7 @@ class ImporterController < ApplicationController
         raise UnsupportedUniqueField, "'#{unique_attr}' is not a valid IssueQuery filter"
       end
 
-      issues = Issue.joins([:project])
+      issues = Issue.visible.joins([:project])
                     .includes(%i[assigned_to status tracker project priority
                                  category fixed_version])
                     .limit(2)

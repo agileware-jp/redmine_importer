@@ -1279,7 +1279,447 @@ class ImporterControllerTest < ActionController::TestCase
     assert response.body.include?('cannot be used to find existing issues')
   end
 
+  # refs #122553: 閲覧・編集できない Issue を更新・作成できないこと
+  test '編集権限のないユーザーは既存Issueを更新できないこと' do
+    login_member!([:import, :view_issues])
+    @iip.update!(csv_data: "#,Subject\n#{@issue.id},imported\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: update_fields_map))
+    assert_response :success
+    assert_equal 'foobar', @issue.reload.subject
+    assert_equal 0, @issue.journals.count
+    assert_equal [1, 0], @iip.reload.import_settings['counts'].values_at('skip_count', 'failed_count')
+  end
+
+  test 'スキップした行数が結果画面に表示されること' do
+    login_member!([:import, :view_issues])
+    @iip.update!(csv_data: "#,Subject\n#{@issue.id},imported\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: update_fields_map))
+    assert_select 'p', text: 'Skipped rows (1)'
+  end
+
+  test 'スキップした行がなければスキップ行数は表示されないこと' do
+    login_member!
+    @iip.update!(csv_data: "#,Subject\n#{@issue.id},imported\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: update_fields_map))
+    assert_select 'p', text: /Skipped rows/, count: 0
+  end
+
+  test '編集権限のあるユーザーは既存Issueを更新できること' do
+    login_member!
+    @iip.update!(csv_data: "#,Subject\n#{@issue.id},imported\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: update_fields_map))
+    assert_response :success
+    assert_equal 'imported', @issue.reload.subject
+  end
+
+  test '閲覧できない他プロジェクトのIssueは更新できないこと' do
+    login_member!
+    hidden = create_issue!(create_hidden_project!, @user, { subject: 'hidden' })
+    @iip.update!(csv_data: "#,Subject\n#{hidden.id},imported\n")
+    run_import_to_completion(build_params(update_issue: 'true', update_other_project: 'true',
+                                          use_issue_id: 'true', fields_map: update_fields_map))
+    assert_response :success
+    assert_equal 'hidden', hidden.reload.subject
+    assert_equal 0, hidden.journals.count
+    assert_equal [0, 1, 0], @iip.reload.import_settings['counts'].values_at('skip_count', 'failed_count', 'update_count')
+  end
+
+  test '件名で照合しても閲覧できないIssueは更新できないこと' do
+    login_member!
+    @member_role.update!(issues_visibility: 'own')
+    @iip.update!(csv_data: "Subject,Start date\nfoobar,2030-01-15\n")
+    fields_map = { 'Subject' => 'standard_field-subject', 'Start date' => 'standard_field-start_date' }
+    run_import_to_completion(build_params(update_issue: 'true', unique_field: 'Subject', fields_map: fields_map))
+    assert_response :success
+    assert_not_equal Date.new(2030, 1, 15), @issue.reload.start_date
+    assert_equal 0, @issue.journals.count
+  end
+
+  test 'ワークフローで読み取り専用の項目を変える行は更新されないこと' do
+    login_member!
+    readonly!('subject')
+    @iip.update!(csv_data: "#,Subject\n#{@issue.id},imported\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: update_fields_map))
+    assert_response :success
+    assert_equal 'foobar', @issue.reload.subject
+    assert_equal 0, @issue.journals.count
+    assert_equal [1, 0, 0], @iip.reload.import_settings['counts'].values_at('skip_count', 'failed_count', 'update_count')
+  end
+
+  test 'ワークフローで読み取り専用のカスタムフィールドを変える行は更新されないこと' do
+    login_member!
+    cf = readonly_note_cf!
+    @iip.update!(csv_data: "#,Note122553\n#{@issue.id},changed\n")
+    fields_map = { '#' => 'standard_field-id', 'Note122553' => 'custom_field-Note122553' }
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_predicate @issue.reload.custom_field_value(cf), :blank?
+    assert_equal [1, 0, 0], @iip.reload.import_settings['counts'].values_at('skip_count', 'failed_count', 'update_count')
+  end
+
+  test 'ワークフローで許可されていないステータスへ変える行は更新されないこと' do
+    login_member!
+    IssueStatus.find_or_create_by!(name: 'Resolved')
+    @iip.update!(csv_data: "#,Status\n#{@issue.id},Resolved\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: status_fields_map))
+    assert_response :success
+    assert_equal 'New', @issue.reload.status.name
+    assert_equal 0, @issue.journals.count
+    assert_equal [1, 0, 0], @iip.reload.import_settings['counts'].values_at('skip_count', 'failed_count', 'update_count')
+  end
+
+  test '同じIssueの後の行がスキップした行のステータスを持ち越さないこと' do
+    login_member!
+    IssueStatus.find_or_create_by!(name: 'Resolved')
+    @iip.update!(csv_data: "#,Subject,Status\n#{@issue.id},s1,\n#{@issue.id},s2,Resolved\n#{@issue.id},s3,\n")
+    run_import_to_completion(build_params(update_issue: 'true',
+                                          fields_map: update_fields_map.merge('Status' => 'standard_field-status')))
+    assert_response :success
+    assert_equal %w[s3 New], [@issue.reload.subject, @issue.status.name]
+  end
+
+  test 'ワークフローで許可されたステータスへは更新できること' do
+    login_member!
+    resolved = IssueStatus.find_or_create_by!(name: 'Resolved')
+    WorkflowTransition.create!(role_id: @member_role.id, tracker_id: @tracker.id,
+                               old_status_id: @issue.status_id, new_status_id: resolved.id)
+    @iip.update!(csv_data: "#,Status\n#{@issue.id},Resolved\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: status_fields_map))
+    assert_response :success
+    assert_equal 'Resolved', @issue.reload.status.name
+  end
+
+  test '閲覧できないIssueを親に指定しても親に設定されないこと' do
+    Setting.stubs(:cross_project_subtasks).returns('system')
+    login_member!([:import, :view_issues, :add_issues, :manage_subtasks])
+    hidden_parent = create_issue!(create_hidden_project!, @user, { subject: 'hidden parent' })
+    @iip.update!(csv_data: "#,Subject,Tracker,Status,Priority,Parent\n" \
+                           ",child122553,Defect,New,Critical,#{hidden_parent.id}\n")
+    run_import_to_completion(build_params(use_issue_id: 'true', fields_map: create_fields_map))
+    assert_response :success
+    assert_nil Issue.find_by!(subject: 'child122553').parent_id
+  end
+
+  test '追加権限のないプロジェクトをプロジェクト列に指定した行は作成されないこと' do
+    login_member!([:import, :view_issues, :add_issues])
+    hidden = create_hidden_project!
+    @iip.update!(csv_data: "Subject,Tracker,Status,Priority,Project\nplanted,Defect,New,Critical,#{hidden.name}\n")
+    run_import_to_completion(build_params(unique_field: 'Subject', fields_map: create_fields_map))
+    assert_response :success
+    assert_nil Issue.find_by(subject: 'planted')
+    assert_equal 1, @iip.reload.import_settings['counts']['failed_count']
+  end
+
+  test '追加権限のあるプロジェクトはプロジェクト列で指定できること' do
+    user = login_member!([:import, :view_issues, :add_issues])
+    hidden = create_hidden_project!
+    Member.create!(principal: user, project: hidden, roles: [@member_role])
+    @iip.update!(csv_data: "Subject,Tracker,Status,Priority,Project\nplanted,Defect,New,Critical,#{hidden.name}\n")
+    run_import_to_completion(build_params(unique_field: 'Subject', fields_map: create_fields_map))
+    assert_response :success
+    assert_equal hidden.id, Issue.find_by!(subject: 'planted').project_id
+  end
+
+  test 'ワークフローで読み取り専用の親Issueを変える行は更新されないこと' do
+    login_member!([:import, :view_issues, :edit_issues, :manage_subtasks])
+    parent = create_issue!(@project, @user, { subject: 'parent122553' })
+    readonly!('parent_issue_id')
+    @iip.update!(csv_data: "#,Parent\n#{@issue.id},#{parent.id}\n")
+    run_import_to_completion(build_params(update_issue: 'true', use_issue_id: 'true', fields_map: parent_fields_map))
+    assert_response :success
+    assert_nil @issue.reload.parent_id
+    assert_equal [1, 0, 0], @iip.reload.import_settings['counts'].values_at('skip_count', 'failed_count', 'update_count')
+  end
+
+  test '読み取り専用のカスタムフィールドが空欄の行は他の項目を更新できること' do
+    login_member!
+    cf = readonly_note_cf!
+    @iip.update!(csv_data: "#,Subject,Note122553\n#{@issue.id},imported,\n")
+    fields_map = update_fields_map.merge('Note122553' => 'custom_field-Note122553')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal 'imported', @issue.reload.subject
+  end
+
+  test 'スキップした行のウォッチャーは追加されないこと' do
+    user = login_member!([:import, :view_issues, :edit_issues, :add_issue_watchers])
+    readonly!('subject')
+    @iip.update!(csv_data: "#,Subject,Watchers\n#{@issue.id},imported,carol\n")
+    fields_map = update_fields_map.merge('Watchers' => 'standard_field-watchers')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_not_includes @issue.reload.watcher_users, user
+  end
+
+  test '番号で照合しても閲覧できないIssueは更新できないこと' do
+    login_member!
+    @member_role.update!(issues_visibility: 'own')
+    @iip.update!(csv_data: "#,Subject\n#{@issue.id},imported\n")
+    run_import_to_completion(build_params(update_issue: 'true', use_issue_id: 'true', fields_map: update_fields_map))
+    assert_response :success
+    assert_equal 'foobar', @issue.reload.subject
+    assert_equal 0, @issue.journals.count
+  end
+
+  test 'CSVの後の行を親に指定しても読み取り専用の親Issueは変わらないこと' do
+    login_member!([:import, :view_issues, :edit_issues, :manage_subtasks])
+    parent = create_issue!(@project, @user, { subject: 'parent122553' })
+    readonly!('parent_issue_id')
+    @iip.update!(csv_data: "#,Subject,Parent\n#{@issue.id},imported,#{parent.id}\n#{parent.id},parent122553,\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: parent_fields_map.merge(update_fields_map)))
+    assert_response :success
+    assert_equal [nil, 'foobar'], [@issue.reload.parent_id, @issue.subject]
+  end
+
+  test '見えなくなった今の親を指定した行は警告なしに更新できること' do
+    Setting.stubs(:cross_project_subtasks).returns('system')
+    hidden_parent = create_issue!(create_hidden_project!, @user, { subject: 'hidden parent' })
+    @issue.reload.update!(parent_issue_id: hidden_parent.id)
+    login_member!([:import, :view_issues, :edit_issues, :manage_subtasks])
+    @iip.update!(csv_data: "#,Subject,Parent\n#{@issue.id},imported,#{hidden_parent.id}\n")
+    fields_map = parent_fields_map.merge(update_fields_map)
+    run_import_to_completion(build_params(update_issue: 'true', use_issue_id: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal ['imported', hidden_parent.id], [@issue.reload.subject, @issue.parent_id]
+    assert_empty @iip.reload.import_settings['messages']
+  end
+
+  test '読み取り専用の数値カスタムフィールドは書式が違うだけなら他の項目を更新できること' do
+    login_member!
+    cf = IssueCustomField.create!(name: 'Rate122553', field_format: 'float',
+                                  projects: [@project], trackers: [@tracker])
+    @issue.reload.update!(custom_field_values: { cf.id.to_s => '1.5' })
+    readonly!(cf.id.to_s)
+    @iip.update!(csv_data: "#,Subject,Rate122553\n#{@issue.id},imported,1.50\n")
+    fields_map = update_fields_map.merge('Rate122553' => 'custom_field-Rate122553')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal 'imported', @issue.reload.subject
+    assert_equal '1.5', @issue.custom_field_value(cf)
+  end
+
+  test '失敗した行の変更を同じIssueの次の行に持ち越さないこと' do
+    login_member!
+    IssueStatus.find_or_create_by!(name: 'Resolved')
+    @iip.update!(csv_data: "#,Subject,Status,Start date\n#{@issue.id},s1,,\n" \
+                           "#{@issue.id},s2,Resolved,notadate\n#{@issue.id},s3,,\n")
+    fields_map = update_fields_map.merge('Status' => 'standard_field-status', 'Start date' => 'standard_field-start_date')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal %w[s3 New], [@issue.reload.subject, @issue.status.name]
+  end
+
+  test '見えないカスタムフィールドに今と同じ値を入れた行もスキップされること' do
+    cf = create_hidden_cf!
+    @issue.reload.update!(custom_field_values: { cf.id.to_s => 'secret' })
+    login_member!
+    @iip.update!(csv_data: "#,Subject,Secret122553\n#{@issue.id},imported,secret\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: hidden_cf_fields_map))
+    assert_response :success
+    assert_equal 'foobar', @issue.reload.subject
+    assert_equal [1, 0, 0], @iip.reload.import_settings['counts'].values_at('skip_count', 'failed_count', 'update_count')
+  end
+
+  test '見えないカスタムフィールドの列が空欄なら値を消さずに他の項目を更新できること' do
+    cf = create_hidden_cf!
+    @issue.reload.update!(custom_field_values: { cf.id.to_s => 'secret' })
+    login_member!
+    @iip.update!(csv_data: "#,Subject,Secret122553\n#{@issue.id},imported,\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: hidden_cf_fields_map))
+    assert_response :success
+    assert_equal %w[imported secret], [@issue.reload.subject, @issue.custom_field_value(cf)]
+  end
+
+  test '読み取り専用の説明が空のとき空欄の行は他の項目を更新できること' do
+    # update_column では空文字が nil で保存されるため、空文字のまま入れる
+    Issue.where(id: @issue.id).update_all(description: '')
+    login_member!
+    readonly!('description')
+    @iip.update!(csv_data: "#,Subject,Description\n#{@issue.id},imported,\n")
+    run_import_to_completion(build_params(update_issue: 'true',
+                                          fields_map: update_fields_map.merge('Description' => 'standard_field-description')))
+    assert_response :success
+    assert_equal 'imported', @issue.reload.subject
+  end
+
+  test '#付きで今の親を指定した行は読み取り専用の親でも他の項目を更新できること' do
+    parent = create_issue!(@project, @user, { subject: 'parent122553' })
+    @issue.reload.update!(parent_issue_id: parent.id)
+    login_member!
+    readonly!('parent_issue_id')
+    @iip.update!(csv_data: "#,Subject,Parent\n#{@issue.id},imported,##{parent.id}\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: parent_fields_map.merge(update_fields_map)))
+    assert_response :success
+    assert_equal [parent.id, 'imported'], [@issue.reload.parent_id, @issue.subject]
+  end
+
+  test 'スキップした行で指定した親は後の行が保存されても付かないこと' do
+    login_member!([:import, :view_issues, :edit_issues, :manage_subtasks])
+    IssueStatus.find_or_create_by!(name: 'Resolved')
+    parent = create_issue!(@project, @user, { subject: 'parent122553' })
+    @iip.update!(csv_data: "#,Subject,Status,Parent\n#{@issue.id},s1,,\n#{@issue.id},s2,Resolved,#{parent.id}\n#{parent.id},p2,,\n")
+    fields_map = update_fields_map.merge(parent_fields_map, 'Status' => 'standard_field-status')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal [nil, 's1', 'p2'], [@issue.reload.parent_id, @issue.subject, parent.reload.subject]
+  end
+
+  test '読み取り専用の親を指定した検証エラーの行は後の行が保存されても親が付かないこと' do
+    login_member!([:import, :view_issues, :edit_issues, :manage_subtasks])
+    readonly!('parent_issue_id')
+    parent = create_issue!(@project, @user, { subject: 'parent122553' })
+    @iip.update!(csv_data: "#,Subject,Parent,Start,Due\n#{@issue.id},s1,,,\n" \
+                           "#{@issue.id},s2,#{parent.id},2026-12-10,2026-12-01\n#{parent.id},p2,,,\n")
+    fields_map = update_fields_map.merge(parent_fields_map, 'Start' => 'standard_field-start_date',
+                                         'Due' => 'standard_field-due_date')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal [nil, 's1', 'p2'], [@issue.reload.parent_id, @issue.subject, parent.reload.subject]
+  end
+
+  test '読み取り専用の親を指定した行が値の誤りで失敗しても後の行の保存で親が付かないこと' do
+    login_member!([:import, :view_issues, :edit_issues, :manage_subtasks])
+    readonly!('parent_issue_id')
+    @tracker.custom_fields << create_date_custom_field!('Date122553', @project)
+    parent = create_issue!(@project, @user, { subject: 'parent122553' })
+    @iip.update!(csv_data: "#,Subject,Parent,Date122553\n#{@issue.id},s1,,\n" \
+                           "#{@issue.id},s2,#{parent.id},notadate\n#{parent.id},p2,,\n")
+    fields_map = update_fields_map.merge(parent_fields_map, 'Date122553' => 'custom_field-Date122553')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal [nil, 's1', 'p2'], [@issue.reload.parent_id, @issue.subject, parent.reload.subject]
+  end
+
+  test 'ワークフロー設定がなくても見えないカスタムフィールドは更新されないこと' do
+    login_member!
+    cf = create_hidden_cf!
+    @iip.update!(csv_data: "#,Secret122553\n#{@issue.id},changed\n")
+    fields_map = { '#' => 'standard_field-id', 'Secret122553' => 'custom_field-Secret122553' }
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_predicate @issue.reload.custom_field_value(cf), :blank?
+  end
+
+  test '変更前のトラッカーで読み取り専用のトラッカーは変えられないこと' do
+    login_member!
+    create_feature_tracker!(@issue.status)
+    readonly!('tracker_id')
+    @iip.update!(csv_data: "#,Tracker\n#{@issue.id},Feature122553\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: tracker_fields_map))
+    assert_response :success
+    assert_equal @tracker, @issue.reload.tracker
+  end
+
+  test '検証エラーにもなる違反行ではウォッチャーが追加されないこと' do
+    user = login_member!([:import, :view_issues, :edit_issues, :add_issue_watchers])
+    readonly!('subject')
+    @iip.update!(csv_data: "#,Subject,Due date,Watchers\n#{@issue.id},imported,2000-01-01,carol\n")
+    fields_map = update_fields_map.merge('Due date' => 'standard_field-due_date',
+                                         'Watchers' => 'standard_field-watchers')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_not_includes @issue.reload.watcher_users, user
+    assert_equal 1, @iip.reload.import_settings['counts']['failed_count']
+  end
+
+  test 'ワークフローでスキップした行は対象プロジェクトの件数に数えないこと' do
+    login_member!
+    readonly!('subject')
+    unchanged = create_issue!(@project, @user, { subject: 'unchanged122553' })
+    @iip.update!(csv_data: "#,Subject\n#{@issue.id},imported\n#{unchanged.id},unchanged122553\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: update_fields_map))
+    assert_response :success
+    assert_equal({ @project.name => 1 }, @iip.reload.import_settings['affect_projects_issues'])
+  end
+
+  test '変更後のトラッカーだけで読み取り専用ならトラッカーを変えられること' do
+    login_member!
+    other_tracker = create_feature_tracker!(@issue.status)
+    readonly!('tracker_id', tracker: other_tracker)
+    @iip.update!(csv_data: "#,Tracker\n#{@issue.id},Feature122553\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: tracker_fields_map))
+    assert_response :success
+    assert_equal other_tracker, @issue.reload.tracker
+  end
+
+  test 'ステータス列がなければトラッカー変更に伴うステータスの変化は遷移を判定しないこと' do
+    login_member!
+    assigned = IssueStatus.find_or_create_by!(name: 'Assigned122553')
+    other_tracker = create_feature_tracker!(assigned)
+    @iip.update!(csv_data: "#,Tracker\n#{@issue.id},Feature122553\n")
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: tracker_fields_map))
+    assert_response :success
+    assert_equal [other_tracker, assigned], [@issue.reload.tracker, @issue.status]
+  end
+
   protected
+
+  # refs #122553: 管理者でないメンバーとしてインポートする
+  def create_hidden_cf!
+    other_role = Role.create!(name: 'issue122553 other')
+    IssueCustomField.create!(name: 'Secret122553', field_format: 'string', visible: false,
+                             role_ids: [other_role.id], projects: [@project], trackers: [@tracker])
+  end
+
+  def hidden_cf_fields_map
+    update_fields_map.merge('Secret122553' => 'custom_field-Secret122553')
+  end
+
+  def readonly_note_cf!
+    cf = IssueCustomField.create!(name: 'Note122553', field_format: 'string',
+                                  projects: [@project], trackers: [@tracker])
+    readonly!(cf.id.to_s)
+    cf
+  end
+
+  def login_member!(permissions = [:import, :view_issues, :edit_issues])
+    @member_role = Role.create!(name: 'issue122553 member', permissions: permissions)
+    user = User.new(firstname: 'Carol', lastname: 'Member', mail: 'carol@example.com')
+    user.login = 'carol'
+    user.save!
+    Member.create!(principal: user, project: @project, roles: [@member_role])
+    user.reload
+    User.stubs(:current).returns(user)
+    @iip = create_iip_for_multivalues!(user, @project)
+    user
+  end
+
+  def create_hidden_project!
+    Project.create!(name: 'hidden122553', identifier: 'importer_hidden_project', is_public: false, trackers: [@tracker])
+  end
+
+  def readonly!(field_name, tracker: @tracker)
+    WorkflowPermission.create!(role: @member_role, tracker: tracker, old_status: @issue.status,
+                               field_name: field_name, rule: 'readonly')
+  end
+
+  def create_feature_tracker!(default_status)
+    tracker = Tracker.create!(name: 'Feature122553', default_status: default_status)
+    @project.trackers << tracker
+    tracker
+  end
+
+  def tracker_fields_map
+    { '#' => 'standard_field-id', 'Tracker' => 'standard_field-tracker' }
+  end
+
+  def parent_fields_map
+    { '#' => 'standard_field-id', 'Parent' => 'standard_field-parent_issue' }
+  end
+
+  def update_fields_map
+    { '#' => 'standard_field-id', 'Subject' => 'standard_field-subject' }
+  end
+
+  def status_fields_map
+    { '#' => 'standard_field-id', 'Status' => 'standard_field-status' }
+  end
+
+  def create_fields_map
+    { '#' => 'standard_field-id', 'Subject' => 'standard_field-subject', 'Tracker' => 'standard_field-tracker',
+      'Status' => 'standard_field-status', 'Priority' => 'standard_field-priority',
+      'Parent' => 'standard_field-parent_issue', 'Project' => 'standard_field-project' }
+  end
 
   # A second project the import was NOT started on, fully able to receive
   # imported issues (importer module enabled, same tracker), so the

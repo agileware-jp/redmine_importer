@@ -31,6 +31,7 @@ ja:
   label_result_projects: "対象となったプロジェクト:"
   label_result_issues: "%{count} 行"
   label_result_failed: "失敗した行数: %{count}"
+  label_result_skipped: "スキップした行数: %{count}"
   label_result_messages: "メッセージ"
 
   option_ignore: "無視"
