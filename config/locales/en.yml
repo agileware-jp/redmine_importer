@@ -31,6 +31,7 @@ en:
   label_result_projects: "Affected projects:"
   label_result_issues: "%{count} issues"
   label_result_failed: "Failed rows (%{count})"
+  label_result_skipped: "Skipped rows (%{count})"
   label_result_messages: "Messages"
 
   option_ignore: "Ignore"
