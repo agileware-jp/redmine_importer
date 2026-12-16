@@ -37,7 +37,7 @@ class ImporterController < ApplicationController
 
     # Delete existing iip to ensure there can't be two iips for a user
     # within the same project; imports the user has in progress on other
-    # projects are independent and must not be discarded (#117121)
+    # projects are independent and must not be discarded
     ImportInProgress.where(user_id: User.current.id, project_id: @project.id).delete_all
     # save import-in-progress data, keyed by user and originating project;
     # run/result requests for any other project must not see or resume it
@@ -380,7 +380,7 @@ class ImporterController < ApplicationController
     # page): send them back to that import instead of failing with the
     # misleading "superseded" error — to the progress page while it is
     # running, so polling resumes from the saved position, or to its report
-    # once it finished (#117120).
+    # once it finished.
     if iip.settings.present?
       if iip.finished?
         flash[:notice] = l(:notice_import_already_finished)
@@ -897,7 +897,7 @@ class ImporterController < ApplicationController
   # project (in addition to user) makes an import invisible from any other
   # project's URL: the batch target project is derived from the URL, so a
   # stale tab on a foreign project would otherwise import the remaining rows
-  # into that unrelated project (#117121). A mismatch behaves exactly like
+  # into that unrelated project. A mismatch behaves exactly like
   # "no import in progress".
   def current_import_in_progress
     ImportInProgress.find_by(user_id: User.current.id, project_id: @project.id)
