@@ -1655,6 +1655,66 @@ class ImporterControllerTest < ActionController::TestCase
   protected
 
   # Helpers for importing as a non-admin member
+  test 'should NOT update an issue that an earlier row made invisible' do
+    user = login_member!
+    @member_role.update!(issues_visibility: 'own')
+    @issue.reload.update!(assigned_to: user)
+    @iip.update!(csv_data: "#,Subject,Assignee\n#{@issue.id},s1,bob\n#{@issue.id},s2,bob\n")
+    fields_map = update_fields_map.merge('Assignee' => 'standard_field-assigned_to')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal %w[s1 bob], [@issue.reload.subject, @issue.assigned_to.login]
+  end
+
+  test 'should NOT set a parent given in a row that failed validation when a later row is saved' do
+    login_member!([:import, :view_issues, :edit_issues, :manage_subtasks])
+    parent = create_issue!(@project, @user, { subject: 'parent issue' })
+    @iip.update!(csv_data: "#,Subject,Parent,Start,Due\n#{@issue.id},s1,,,\n" \
+                           "#{@issue.id},s2,#{parent.id},2026-12-10,2026-12-01\n#{parent.id},p2,,,\n")
+    fields_map = update_fields_map.merge(parent_fields_map, 'Start' => 'standard_field-start_date',
+                                         'Due' => 'standard_field-due_date')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal [nil, 's1', 'p2'], [@issue.reload.parent_id, @issue.subject, parent.reload.subject]
+  end
+
+  test 'should NOT update a row whose author column names another user when not admin' do
+    login_member!
+    @iip.update!(csv_data: "#,Subject,Author\n#{@issue.id},imported,bob\n")
+    fields_map = update_fields_map.merge('Author' => 'standard_field-author')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal ['foobar', 0], [@issue.reload.subject, @issue.journals.count]
+    assert_includes response.body, 'only administrators can set the author'
+  end
+
+  test 'should NOT create an issue whose author column names another user when not admin' do
+    login_member!([:import, :view_issues, :add_issues])
+    @iip.update!(csv_data: "#,Subject,Tracker,Author\n1,created,Defect,bob\n")
+    fields_map = update_fields_map.merge('Tracker' => 'standard_field-tracker', 'Author' => 'standard_field-author')
+    assert_no_difference('Issue.count') do
+      run_import_to_completion(build_params(fields_map: fields_map))
+    end
+    assert_response :success
+  end
+
+  test 'should update a row whose author column names the importing user when not admin' do
+    login_member!
+    @iip.update!(csv_data: "#,Subject,Author\n#{@issue.id},imported,carol\n")
+    fields_map = update_fields_map.merge('Author' => 'standard_field-author')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal %w[imported carol], [@issue.reload.subject, @issue.journals.last.user.login]
+  end
+
+  test 'should record the author column as the journal user for an admin' do
+    @iip.update!(csv_data: "#,Subject,Author\n#{@issue.id},imported,alice\n")
+    fields_map = update_fields_map.merge('Author' => 'standard_field-author')
+    run_import_to_completion(build_params(update_issue: 'true', fields_map: fields_map))
+    assert_response :success
+    assert_equal %w[imported alice], [@issue.reload.subject, @issue.journals.last.user.login]
+  end
+
   def create_hidden_cf!
     other_role = Role.create!(name: 'other role')
     IssueCustomField.create!(name: 'SecretNote', field_format: 'string', visible: false,

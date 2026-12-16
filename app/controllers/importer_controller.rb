@@ -155,7 +155,7 @@ class ImporterController < ApplicationController
           raise RowFailed
         end
         # Whether the tracker is read-only is judged on the state before the change
-        @tracker_read_only = issue.read_only_attribute_names(User.current).include?('tracker_id')
+        @tracker_read_only = issue.read_only_attribute_names.include?('tracker_id')
 
         # init journal
         note = row[journal_field] || ''
@@ -370,7 +370,7 @@ class ImporterController < ApplicationController
   # As in Redmine core, non-editable custom fields are never rewritten,
   # not even for a format difference or a blank hidden column
   def keep_locked_custom_field_values(issue)
-    editable_ids = issue.editable_custom_field_values(User.current).map(&:custom_field_id)
+    editable_ids = issue.editable_custom_field_values.map(&:custom_field_id)
     issue.custom_field_values.each { |v| v.value = v.value_was unless editable_ids.include?(v.custom_field_id) }
   end
 
@@ -379,7 +379,7 @@ class ImporterController < ApplicationController
   # Any non-blank hidden cell is a violation so values cannot be guessed; 1.50 vs 1.5 is not a change
   def workflow_violation?(issue, row, status, deferred_parent)
     user = User.current
-    read_only = issue.read_only_attribute_names(user)
+    read_only = issue.read_only_attribute_names
     numeric = %w[int float]
     values = lambda do |cfv, v|
       cf = cfv.custom_field
@@ -636,6 +636,7 @@ class ImporterController < ApplicationController
     default_tracker = import_param('default_tracker')
     journal_field = import_param('journal_field')
 
+    @deferred_callbacks.begin_row
     project = Project.find_by_name(fetch('standard_field-project', row))
     project ||= @project
 
@@ -666,6 +667,12 @@ class ImporterController < ApplicationController
                else
                  User.current
                end
+      # As in Redmine core (author_id is not a safe attribute), only admins may act as another user
+      unless author == User.current || User.current.admin?
+        log_failure(row, l(:warning_author_not_allowed, issue_num: @failed_count + 1,
+                                                        login: fetch('standard_field-author', row)))
+        return
+      end
       priority = Enumeration.find_by_name(fetch('standard_field-priority', row))
       category_name = fetch('standard_field-category', row)
       category = IssueCategory.find_by_project_id_and_name(project.id,
@@ -724,14 +731,12 @@ class ImporterController < ApplicationController
 
       update_project_issues_stat(project)
       assign_issue_attrs(issue, category, fixed_version_id, assigned_to, status, row, priority, tracker)
-      @deferred_callbacks.begin_row
       deferred_parent = handle_parent_issues(issue, row, ignore_non_exist, @unique_attr, unique_field)
       handle_custom_fields(add_versions, issue, project, row)
       issue.singleton_class.include RedmineImporter::Concerns::ValidateStatus
       # Skip violating rows entirely (handle_issue_update has already counted them); a row that is also invalid
       # is reported as a validation error without saving. Watchers are saved immediately, so they are not added
       violation = update_issue && workflow_violation?(issue, row, status, deferred_parent)
-      @deferred_callbacks.discard_row if violation
       if violation && issue.valid?
         @update_count -= 1
         @skip_count += 1
@@ -838,6 +843,7 @@ class ImporterController < ApplicationController
   ensure
     # Do not carry changes from an unsaved row over to the next row for the same issue
     @issue_by_unique_attr.forget(row[unique_field]) if unique_field && !issue_saved
+    @deferred_callbacks.discard_row unless issue_saved
   end
 
   # Import options captured from the mapping form, in a JSON-serializable
@@ -1089,13 +1095,11 @@ class ImporterController < ApplicationController
   def issue_for_unique_attr(unique_attr, attr_value, row_data)
     if @issue_by_unique_attr.key?(attr_value)
       cached = @issue_by_unique_attr[attr_value]
-      # The cache is authoritative for values this import created: a nil hit
-      # means the issue was deleted after an earlier batch imported it, so
-      # treat it as not found and let the row fail gracefully instead of
-      # crashing the whole batch request.
-      return cached if cached
+      # The cache is authoritative for values this import created: a nil hit (deleted after an earlier batch)
+      # or an issue an earlier row made invisible is treated as not found, like Issue.visible below
+      return cached if cached&.visible?
 
-      raise NoIssueForUniqueValue, "Issue with #{unique_attr} of '#{attr_value}' was deleted"
+      raise NoIssueForUniqueValue, "Issue with #{unique_attr} of '#{attr_value}' was deleted or is not visible"
     end
 
     if use_issue_id && unique_attr == 'standard_field-id'
