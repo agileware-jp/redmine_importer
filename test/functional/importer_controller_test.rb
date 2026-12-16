@@ -943,7 +943,7 @@ class ImporterControllerTest < ActionController::TestCase
     assert response.body.include?(I18n.t(:error_issue_id_taken))
   end
 
-  # --- Mapping form resubmission (refs #117120) ---
+  # --- Mapping form resubmission ---
   # Pressing the browser's back button from the progress page and submitting
   # the mapping form again must never restart the import (that would
   # duplicate the already imported rows), but it must not cut the running
@@ -1026,7 +1026,7 @@ class ImporterControllerTest < ActionController::TestCase
     assert_redirected_to project_importer_path(project_id: @project.identifier)
   end
 
-  # --- Cross-project protection (refs #117121) ---
+  # --- Cross-project protection ---
   # An import started on one project must not be visible or resumable through
   # another project's URL: the batch target project is derived from the URL,
   # so a foreign URL would import the remaining rows into the wrong project.
@@ -1121,7 +1121,7 @@ class ImporterControllerTest < ActionController::TestCase
     assert_response :forbidden
   end
 
-  # --- Per-project isolation of match (refs #117121) ---
+  # --- Per-project isolation of match ---
   # Starting an import must only replace the user's previous import on the
   # same project: an import the user has in progress on another project is
   # independent and must not be discarded.

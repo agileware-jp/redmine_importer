@@ -18,7 +18,7 @@ Redmine::Plugin.register :redmine_importer do
 
   project_module :importer do
     # Every action must be declared here so that ImporterController's
-    # `authorize` filter can also protect the result/run pages (#117121).
+    # `authorize` filter can also protect the result/run pages.
     permission :import, importer: %i[index match result run]
   end
   menu :project_menu,
