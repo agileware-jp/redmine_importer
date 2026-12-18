@@ -28,5 +28,9 @@ module RedmineImporter
       @ids[value] = issue.id
       @issues[value] = issue
     end
+
+    def forget(value)
+      @issues.delete(value)
+    end
   end
 end

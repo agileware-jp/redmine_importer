@@ -31,6 +31,7 @@ ja:
   label_result_projects: "対象となったプロジェクト:"
   label_result_issues: "%{count} 行"
   label_result_failed: "失敗した行数: %{count}"
+  label_result_skipped: "スキップした行数: %{count}"
   label_result_messages: "メッセージ"
 
   option_ignore: "無視"
@@ -61,6 +62,7 @@ ja:
   error_encoding_mismatch: "ファイルのエンコーディングが選択した文字コードと一致しません。正しい文字コードを選択して再度アップロードしてください。"
 
   warning_record_not_found: "警告: チケット %{issue_num} の追加時に、%{class_name} %{key} が見つかりませんでした。"
+  warning_author_not_allowed: "警告: チケット %{issue_num} は取り込みませんでした。作成者を他のユーザー（%{login}）にできるのは管理者だけです。"
   warning_invalid_value: "警告: チケット %{issue_num} の追加時に、%{value} は有効な値ではありません。"
   warning_validation_errors: "警告: チケット %{issue_num} でデータ検証エラーが発生しました。"
   warning_attr_error: "エラー: %{attr} %{message}"

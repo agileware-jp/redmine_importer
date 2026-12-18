@@ -9,10 +9,11 @@ module RedmineImporter
     # references survive across batched import requests
     # (ImportInProgress#import_settings round-trips them through JSON,
     # turning callback-name symbols into strings — `execute` handles both).
-    def initialize(issue_cache:, messages:, pending: {})
+    def initialize(issue_cache:, messages:, pending: {}, workflow_user: nil)
       @pending = pending || {}
       @issue_cache = issue_cache
       @messages = messages
+      @workflow_user = workflow_user
     end
 
     # Unresolved callbacks, in a JSON-serializable form.
@@ -21,8 +22,21 @@ module RedmineImporter
     # Registers a callback to be executed when an issue with the given
     # unique_value is imported.
     def register(unique_value, callback_name, *args)
-      @pending[unique_value] ||= []
-      @pending[unique_value] << [callback_name, args]
+      entry = [callback_name, args]
+      (@pending[unique_value] ||= []) << entry
+      @row_entries&.push([unique_value, entry])
+    end
+
+    # Allow discarding only the callbacks registered by a skipped row
+    def begin_row
+      @row_entries = []
+    end
+
+    def discard_row
+      @row_entries.each do |value, entry|
+        @pending[value].delete_if { |e| e.equal?(entry) }
+        @pending.delete(value) if @pending[value].empty?
+      end
     end
 
     # Executes pending callbacks for the given unique_value.
@@ -53,6 +67,10 @@ module RedmineImporter
 
       # Reload to get latest version and avoid StaleObjectError
       child_issue.reload
+      # Never change a parent that is read-only by workflow, including one registered by a failed row
+      return if @workflow_user && child_issue.parent_id != parent_issue.id &&
+                child_issue.read_only_attribute_names(@workflow_user).include?('parent_issue_id')
+
       child_issue.parent_issue_id = parent_issue.id
       unless child_issue.save
         @messages << "Warning: Failed to set parent for issue '#{child_unique_value}': " \

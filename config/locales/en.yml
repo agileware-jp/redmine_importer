@@ -31,6 +31,7 @@ en:
   label_result_projects: "Affected projects:"
   label_result_issues: "%{count} issues"
   label_result_failed: "Failed rows (%{count})"
+  label_result_skipped: "Skipped rows (%{count})"
   label_result_messages: "Messages"
 
   option_ignore: "Ignore"
@@ -60,6 +61,7 @@ en:
   error_encoding_mismatch: "The file encoding does not match the selected character encoding. Please select the correct character encoding and upload again."
 
   warning_record_not_found: "Warning: When adding issue %{issue_num} below, the %{class_name} %{key} was not found"
+  warning_author_not_allowed: "Warning: Issue %{issue_num} below was not imported: only administrators can set the author to another user (%{login})"
   warning_invalid_value: "Warning: When adding issue %{issue_num} below, %{value} is not a valid value."
   warning_validation_errors: "Warning: The following data-validation errors occurred on issue %{issue_num} in the list below"
   warning_attr_error: "Error: %{attr} %{message}"

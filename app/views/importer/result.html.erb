@@ -8,6 +8,9 @@
   :handle_count => @handle_count,
   :success_count => @handle_count) %>
 </p>
+<% if @skip_count > 0 %>
+  <p><%= l(:label_result_skipped, count: @skip_count) %></p>
+<% end %>
 
 <p><%= l(:label_result_projects) %>
   <br/>
