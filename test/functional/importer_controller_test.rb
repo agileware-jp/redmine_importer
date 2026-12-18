@@ -1420,6 +1420,31 @@ class ImporterControllerTest < ActionController::TestCase
     assert_equal hidden.id, Issue.find_by!(subject: 'planted').project_id
   end
 
+  test 'should update another project issue via its project column with edit permission only' do
+    user = login_member!
+    other = create_hidden_project!
+    Member.create!(principal: user, project: other, roles: [@member_role])
+    issue = create_issue!(other, @user, { subject: 'other issue' })
+    @iip.update!(csv_data: "#,Subject,Project\n#{issue.id},imported,#{other.name}\n")
+    run_import_to_completion(build_params(update_issue: 'true', update_other_project: 'true', use_issue_id: 'true',
+                                          fields_map: update_fields_map.merge('Project' => 'standard_field-project')))
+    assert_response :success
+    assert_equal 'imported', issue.reload.subject
+  end
+
+  test 'should NOT update via a project column naming a project without edit permission' do
+    login_member!
+    hidden = create_hidden_project!
+    @iip.update!(csv_data: "#,Subject,Category,Project\n#{@issue.id},imported,planted,#{hidden.name}\n")
+    fields_map = update_fields_map.merge('Category' => 'standard_field-category', 'Project' => 'standard_field-project')
+    run_import_to_completion(build_params(update_issue: 'true', use_issue_id: 'true', add_categories: 'true',
+                                          fields_map: fields_map))
+    assert_response :success
+    assert_equal 'foobar', @issue.reload.subject
+    assert_empty hidden.issue_categories
+    assert_equal 1, @iip.reload.import_settings['counts']['failed_count']
+  end
+
   test 'should NOT update a row that changes a workflow read-only parent' do
     login_member!([:import, :view_issues, :edit_issues, :manage_subtasks])
     parent = create_issue!(@project, @user, { subject: 'parent issue' })

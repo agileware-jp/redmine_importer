@@ -641,8 +641,10 @@ class ImporterController < ApplicationController
     project ||= @project
 
     begin
-      # Do not let a project column create issues in a project the user cannot add issues to
-      if project != @project && !User.current.allowed_to?(:add_issues, project)
+      # A project column must not reach a project the user cannot act in: creating needs add_issues there,
+      # updating needs an edit permission (categories and versions may be created there before the issue check)
+      permissions = update_issue ? [:edit_issues, :edit_own_issues] : [:add_issues]
+      if project != @project && permissions.none? { |permission| User.current.allowed_to?(permission, project) }
         @unfound_class = 'Project'
         @unfound_key = fetch('standard_field-project', row)
         raise ActiveRecord::RecordNotFound
