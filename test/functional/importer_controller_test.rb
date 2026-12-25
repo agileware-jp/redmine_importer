@@ -667,6 +667,49 @@ class ImporterControllerTest < ActionController::TestCase
     file.unlink
   end
 
+  test 'should escape the csv content in the error for a file without data lines' do
+    post_match!(@project, "<img src=x onerror=alert(1)>\n")
+
+    assert_redirected_to project_importer_path(project_id: @project.identifier)
+    assert_equal "#{I18n.t(:error_csv_no_data)}<br/><br/>Header :<br/>&lt;img src=x onerror=alert(1)&gt;\n",
+                 flash[:error]
+  end
+
+  test 'should escape the header and the failing line in the error for a malformed csv' do
+    post_match!(@project, "<img src=x onerror=alert(1)>,b\n1,2\n\"<b>,3\n")
+
+    assert_redirected_to project_importer_path(project_id: @project.identifier)
+    assert_includes flash[:error], '<br/><br/>Header :<br/>&lt;img src=x onerror=alert(1)&gt;,b'
+    assert_includes flash[:error], '<br/><br/>Error on header or line :<br/>&quot;&lt;b&gt;,3'
+  end
+
+  test 'should escape the exception message in the error for a malformed csv' do
+    CSV.stubs(:new).raises(StandardError, '<img src=x onerror=alert(1)>')
+
+    post_match!(@project, "a,b\n1,2\n")
+
+    assert_redirected_to project_importer_path(project_id: @project.identifier)
+    assert flash[:error].start_with?('&lt;img src=x onerror=alert(1)&gt;<br/><br/>Header :<br/>a,b')
+  end
+
+  test 'should escape the header in the error for a missing column header' do
+    post_match!(@project, "<img src=x onerror=alert(1)>,,c\n1,2,3\n")
+
+    assert_redirected_to project_importer_path(project_id: @project.identifier)
+    assert_includes flash[:error], '<br/><br/>Header :<br/>&lt;img src=x onerror=alert(1)&gt;,,c'
+  end
+
+  test 'should render the csv content as text in the error on the importer page' do
+    post_match!(@project, "<img src=x onerror=alert(1)>\n")
+    # The multipart content type of the upload would make the GET fail to parse.
+    @request.delete_header('CONTENT_TYPE')
+    get :index, params: { project_id: @project.identifier }
+
+    assert_response :success
+    assert_select '#flash_error img', 0
+    assert_select '#flash_error', text: /<img src=x onerror=alert\(1\)>/
+  end
+
   test 'should use id-based search when use_issue_id is true' do
     # Create parent issue (id will be auto-generated)
     parent = create_issue!(@project, @user, subject: 'Parent Issue')
